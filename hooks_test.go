@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -34,13 +35,14 @@ func TestHooksSpecsAndCapability(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(specs) != 3 {
+	if len(specs) != 4 {
 		t.Fatalf("specs = %#v", specs)
 	}
 	want := map[string]peggplugin.HookKind{
 		HookRunPrepare:          peggplugin.HookFilter,
 		HookCardSucceeded:       peggplugin.HookAction,
 		HookChangeRequestRoutes: peggplugin.HookFilter,
+		HookCardMerge:           peggplugin.HookFilter,
 	}
 	for _, spec := range specs {
 		kind, ok := want[spec.Name]
@@ -681,5 +683,252 @@ func TestRunPrepareSkipsNonGitRepo(t *testing.T) {
 	}
 	if result.Handled {
 		t.Fatal("run.prepare should be skipped for a non-git repository")
+	}
+}
+
+func TestRunPrepareSkipsPreparedContext(t *testing.T) {
+	repo := initGitRepo(t)
+	preparedPath := t.TempDir()
+	plugin := &Plugin{settings: Settings{Enabled: true, WorktreeRoot: ".pegg-worktrees", DefaultBase: "main"}}
+	cardContext := &RunContext{Kind: "worktree", Path: preparedPath, Branch: "pegg/existing", Base: "main", Label: "existing"}
+	cases := []RunPrepare{
+		{
+			Card:       Card{ID: "card-abc", Title: "Fix login", Context: cardContext},
+			Repo:       repo,
+			BaseBranch: "main",
+			Context:    *cardContext,
+			Prepared:   true,
+		},
+		{
+			Card:       Card{ID: "card-abc", Title: "Fix login", Context: cardContext},
+			Repo:       repo,
+			BaseBranch: "main",
+			Context:    *cardContext,
+		},
+	}
+	for i, tc := range cases {
+		payload, _ := json.Marshal(tc)
+		result, err := plugin.ExecuteHook(peggplugin.HookRequest{Name: HookRunPrepare, Value: payload})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result == nil || !result.Handled {
+			t.Fatalf("case %d: result = %#v", i, result)
+		}
+		var prepared RunPrepare
+		if err := json.Unmarshal(result.Value, &prepared); err != nil {
+			t.Fatal(err)
+		}
+		if prepared.Context.Kind != cardContext.Kind || prepared.Context.Path != cardContext.Path ||
+			prepared.Context.Branch != cardContext.Branch || prepared.Context.Base != cardContext.Base ||
+			prepared.Context.Label != cardContext.Label {
+			t.Fatalf("case %d: context = %#v", i, prepared.Context)
+		}
+		if prepared.Card.Context == nil || prepared.Card.Context.Kind != cardContext.Kind ||
+			prepared.Card.Context.Path != cardContext.Path || prepared.Card.Context.Branch != cardContext.Branch {
+			t.Fatalf("case %d: card context = %#v", i, prepared.Card.Context)
+		}
+	}
+	if _, err := os.Stat(repo + "/.pegg-worktrees"); !os.IsNotExist(err) {
+		t.Fatalf("prepared run should not create worktrees: %v", err)
+	}
+}
+
+func TestCardMergeCloud(t *testing.T) {
+	var listed, merged bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/repositories/acme/widgets/pullrequests":
+			listed = true
+			if r.URL.Query().Get("state") != "OPEN" || !strings.Contains(r.URL.Query().Get("q"), "pegg/fix") {
+				t.Errorf("query = %s", r.URL.RawQuery)
+			}
+			fmt.Fprint(w, `{"values":[{"id":42,"state":"OPEN","links":{"html":{"href":"https://bitbucket.org/acme/widgets/pull-requests/42"}},"source":{"branch":{"name":"pegg/fix"}}}]}`)
+		case r.Method == http.MethodPost && r.URL.EscapedPath() == "/repositories/acme/widgets/pullrequests/42/merge":
+			merged = true
+			fmt.Fprint(w, `{"id":42,"state":"MERGED","links":{"html":{"href":"https://bitbucket.org/acme/widgets/pull-requests/42"}},"merge_commit":{"hash":"cloudsha"}}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	plugin := &Plugin{settings: Settings{
+		Enabled:   true,
+		Kind:      kindCloud,
+		BaseURL:   server.URL,
+		Workspace: "acme",
+		Repo:      "widgets",
+		Email:     "bot@example.com",
+		APIToken:  "api-token",
+	}}
+	result := executeHookT(t, plugin, HookCardMerge, peggplugin.HookFilter, CardMerge{
+		Card:                  Card{ID: "card-1", Title: "Fix widget", Context: &RunContext{Kind: "worktree", Branch: "pegg/fix"}},
+		Context:               &RunContext{Kind: "worktree", Branch: "pegg/fix", Base: "main"},
+		Repo:                  t.TempDir(),
+		Branch:                "pegg/fix",
+		ChangeRequestProvider: "bitbucket",
+	})
+	if !result.Handled {
+		t.Fatal("merge hook was not handled")
+	}
+	if !listed || !merged {
+		t.Fatalf("listed = %t, merged = %t", listed, merged)
+	}
+	var out CardMerge
+	if err := json.Unmarshal(result.Value, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.Handled || !out.Merged || out.Commit != "cloudsha" || out.URL != "https://bitbucket.org/acme/widgets/pull-requests/42" {
+		t.Fatalf("out = %#v", out)
+	}
+	if out.Card.Context == nil || out.Card.Context.Branch != "pegg/fix" {
+		t.Fatalf("card context lost: %#v", out.Card.Context)
+	}
+}
+
+func TestCardMergeDataCenter(t *testing.T) {
+	var listed, merged bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/rest/api/1.0/projects/PROJ/repos/widgets/pull-requests":
+			listed = true
+			if r.URL.Query().Get("state") != "OPEN" {
+				t.Errorf("query = %s", r.URL.RawQuery)
+			}
+			fmt.Fprint(w, `{"values":[{"id":7,"version":3,"state":"OPEN","fromRef":{"id":"refs/heads/pegg/fix","displayId":"pegg/fix"},"links":{"self":[{"href":"https://bb.example.com/projects/PROJ/repos/widgets/pull-requests/7"}]}}]}`)
+		case r.Method == http.MethodPost && r.URL.EscapedPath() == "/rest/api/1.0/projects/PROJ/repos/widgets/pull-requests/7/merge":
+			merged = true
+			if r.URL.Query().Get("version") != "3" {
+				t.Errorf("version = %q", r.URL.Query().Get("version"))
+			}
+			fmt.Fprint(w, `{"id":7,"state":"MERGED","links":{"self":[{"href":"https://bb.example.com/projects/PROJ/repos/widgets/pull-requests/7"}]},"mergeCommit":{"hash":"dcsha"}}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	plugin := &Plugin{settings: Settings{
+		Enabled:  true,
+		Kind:     kindDataCenter,
+		BaseURL:  server.URL,
+		Project:  "PROJ",
+		Repo:     "widgets",
+		Token:    "dc-token",
+		Username: "admin",
+		Password: "never-used",
+	}}
+	result := executeHookT(t, plugin, HookCardMerge, peggplugin.HookFilter, CardMerge{
+		Card:                  Card{ID: "card-2", Title: "Fix widget"},
+		Repo:                  "PROJ/widgets",
+		Branch:                "pegg/fix",
+		ChangeRequestProvider: "bitbucket",
+	})
+	if !result.Handled {
+		t.Fatal("merge hook was not handled")
+	}
+	if !listed || !merged {
+		t.Fatalf("listed = %t, merged = %t", listed, merged)
+	}
+	var out CardMerge
+	if err := json.Unmarshal(result.Value, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.Handled || !out.Merged || out.Commit != "dcsha" || out.URL != "https://bb.example.com/projects/PROJ/repos/widgets/pull-requests/7" {
+		t.Fatalf("out = %#v", out)
+	}
+}
+
+func TestCardMergeNoPullRequest(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.EscapedPath() == "/repositories/acme/widgets/pullrequests" {
+			fmt.Fprint(w, `{"values":[]}`)
+			return
+		}
+		t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(server.Close)
+
+	plugin := &Plugin{settings: Settings{
+		Enabled:   true,
+		Kind:      kindCloud,
+		BaseURL:   server.URL,
+		Workspace: "acme",
+		Repo:      "widgets",
+		Email:     "bot@example.com",
+		APIToken:  "api-token",
+	}}
+	result := executeHookT(t, plugin, HookCardMerge, peggplugin.HookFilter, CardMerge{
+		Card:                  Card{ID: "card-1"},
+		Repo:                  "acme/widgets",
+		Branch:                "pegg/missing",
+		ChangeRequestProvider: "bitbucket",
+	})
+	var out CardMerge
+	if err := json.Unmarshal(result.Value, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.Handled || out.Merged || !strings.Contains(out.Message, "no open pull request") {
+		t.Fatalf("out = %#v", out)
+	}
+}
+
+func TestCardMergeOtherProviderNoop(t *testing.T) {
+	plugin := &Plugin{settings: Settings{
+		Enabled:   true,
+		Kind:      kindCloud,
+		Workspace: "acme",
+		Repo:      "widgets",
+		Email:     "bot@example.com",
+		APIToken:  "api-token",
+	}}
+	result := executeHookT(t, plugin, HookCardMerge, peggplugin.HookFilter, CardMerge{
+		Card:                  Card{ID: "card-1"},
+		Repo:                  "acme/widgets",
+		Branch:                "pegg/fix",
+		ChangeRequestProvider: "github",
+	})
+	if result.Handled {
+		t.Fatal("merge hook should not be handled for another provider")
+	}
+}
+
+func TestCardMergeRedactsError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"errors":[{"message":"bad credentials dc-secret-token super-secret-password"}]}`))
+	}))
+	t.Cleanup(server.Close)
+
+	plugin := &Plugin{settings: Settings{
+		Enabled:  true,
+		Kind:     kindDataCenter,
+		BaseURL:  server.URL,
+		Project:  "PROJ",
+		Repo:     "widgets",
+		Token:    "dc-secret-token",
+		Username: "admin",
+		Password: "super-secret-password",
+	}}
+	result := executeHookT(t, plugin, HookCardMerge, peggplugin.HookFilter, CardMerge{
+		Card:                  Card{ID: "card-1"},
+		Repo:                  "PROJ/widgets",
+		Branch:                "pegg/fix",
+		ChangeRequestProvider: "bitbucket",
+	})
+	if strings.Contains(string(result.Value), "dc-secret-token") || strings.Contains(string(result.Value), "super-secret-password") {
+		t.Fatalf("secret leaked: %s", result.Value)
+	}
+	var out CardMerge
+	if err := json.Unmarshal(result.Value, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.Handled || out.Merged || !strings.Contains(out.Message, "[redacted]") {
+		t.Fatalf("out = %#v", out)
 	}
 }

@@ -14,6 +14,7 @@ const (
 	HookRunPrepare          = "kanban.run.prepare"
 	HookCardSucceeded       = "kanban.card.succeeded"
 	HookChangeRequestRoutes = "kanban.change_request.routes"
+	HookCardMerge           = "kanban.card.merge"
 
 	hookPriority = 10
 )
@@ -37,6 +38,7 @@ type Card struct {
 	Assignee  string         `json:"assignee,omitempty"`
 	Source    string         `json:"source"`
 	Issue     *IssueRef      `json:"issue,omitempty"`
+	Context   *RunContext    `json:"context,omitempty"`
 	Worktree  *WorktreeEntry `json:"worktree,omitempty"`
 	CreatedAt string         `json:"created_at"`
 	UpdatedAt string         `json:"updated_at"`
@@ -58,6 +60,21 @@ type RunPrepare struct {
 	BaseBranch            string     `json:"base_branch,omitempty"`
 	ChangeRequestProvider string     `json:"change_request_provider,omitempty"`
 	Context               RunContext `json:"context"`
+	Prepared              bool       `json:"prepared,omitempty"`
+}
+
+type CardMerge struct {
+	Card                  Card        `json:"card"`
+	Context               *RunContext `json:"context,omitempty"`
+	Repo                  string      `json:"repo"`
+	BaseBranch            string      `json:"base_branch,omitempty"`
+	Branch                string      `json:"branch,omitempty"`
+	ChangeRequestProvider string      `json:"change_request_provider,omitempty"`
+	Handled               bool        `json:"handled,omitempty"`
+	Merged                bool        `json:"merged,omitempty"`
+	Message               string      `json:"message,omitempty"`
+	Commit                string      `json:"commit,omitempty"`
+	URL                   string      `json:"url,omitempty"`
 }
 
 type CardSucceeded struct {
@@ -97,6 +114,12 @@ func (p *Plugin) Hooks() ([]peggplugin.HookSpec, error) {
 			Priority:    hookPriority,
 			Description: "Route issues from configured providers to Bitbucket pull requests.",
 		},
+		{
+			Name:        HookCardMerge,
+			Kind:        peggplugin.HookFilter,
+			Priority:    hookPriority,
+			Description: "Merge the Bitbucket pull request for a Kanban card.",
+		},
 	}, nil
 }
 
@@ -117,6 +140,8 @@ func executeHook(settings Settings, req peggplugin.HookRequest) (*peggplugin.Hoo
 		return hookCardSucceeded(settings, req)
 	case HookChangeRequestRoutes:
 		return hookChangeRequestRoutes(settings, req)
+	case HookCardMerge:
+		return hookCardMerge(settings, req)
 	default:
 		return &peggplugin.HookResult{Handled: false}, nil
 	}
@@ -158,7 +183,17 @@ func hookRunPrepare(settings Settings, req peggplugin.HookRequest) (*peggplugin.
 			return nil, fmt.Errorf("decode %s payload: %w", HookRunPrepare, err)
 		}
 	}
-	if !settings.Enabled || strings.TrimSpace(payload.Repo) == "" || !handlesChangeRequest(payload.ChangeRequestProvider) || !isGitRepo(payload.Repo) {
+	if !settings.Enabled || !handlesChangeRequest(payload.ChangeRequestProvider) {
+		return &peggplugin.HookResult{Handled: false}, nil
+	}
+	if payload.Prepared || (strings.TrimSpace(payload.Context.Kind) == "worktree" && strings.TrimSpace(payload.Context.Path) != "") {
+		value, err := json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("encode %s payload: %w", HookRunPrepare, err)
+		}
+		return &peggplugin.HookResult{Value: value, Handled: true}, nil
+	}
+	if strings.TrimSpace(payload.Repo) == "" || !isGitRepo(payload.Repo) {
 		return &peggplugin.HookResult{Handled: false}, nil
 	}
 
@@ -290,6 +325,106 @@ func hookCardSucceeded(settings Settings, req peggplugin.HookRequest) (*peggplug
 		return nil, fmt.Errorf("encode %s payload: %w", HookCardSucceeded, err)
 	}
 	return &peggplugin.HookResult{Value: value, Handled: true}, nil
+}
+
+func hookCardMerge(settings Settings, req peggplugin.HookRequest) (*peggplugin.HookResult, error) {
+	var payload CardMerge
+	if len(req.Value) > 0 && string(req.Value) != "null" {
+		if err := json.Unmarshal(req.Value, &payload); err != nil {
+			return nil, fmt.Errorf("decode %s payload: %w", HookCardMerge, err)
+		}
+	}
+	if !settings.Enabled || !handlesChangeRequest(payload.ChangeRequestProvider) {
+		return &peggplugin.HookResult{Handled: false}, nil
+	}
+	payload.Handled = true
+	fail := func(message string) (*peggplugin.HookResult, error) {
+		payload.Merged = false
+		payload.Message = message
+		value, err := json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("encode %s payload: %w", HookCardMerge, err)
+		}
+		return &peggplugin.HookResult{Value: value, Handled: true}, nil
+	}
+	branch := strings.TrimSpace(payload.Branch)
+	if branch == "" && payload.Context != nil {
+		branch = strings.TrimSpace(payload.Context.Branch)
+	}
+	if branch == "" && payload.Card.Context != nil {
+		branch = strings.TrimSpace(payload.Card.Context.Branch)
+	}
+	if branch == "" {
+		return fail("branch is required to merge a pull request")
+	}
+	target, err := resolveTarget(settings, mergeDirs(payload, settings))
+	if err != nil {
+		return fail(redactSettings(err.Error(), settings))
+	}
+	originalKind := normalizeKind(settings.Kind)
+	settings.Kind = target.Kind
+	switch {
+	case target.BaseURL != "":
+		settings.BaseURL = target.BaseURL
+	case originalKind != target.Kind:
+		settings.BaseURL = ""
+	}
+	target.BaseURL = settings.BaseURL
+
+	ctx, cancel := hookContext(req, settings)
+	defer cancel()
+
+	client, err := newClient(settings)
+	if err != nil {
+		return fail(redactSettings(err.Error(), settings))
+	}
+	info, found, err := client.findPullRequest(ctx, target, branch)
+	if err != nil {
+		return fail(redactSettings(err.Error(), settings))
+	}
+	if !found {
+		return fail(fmt.Sprintf("no open pull request found for branch %s", branch))
+	}
+	merged, err := client.mergePullRequest(ctx, target, info, "")
+	if err != nil {
+		return fail(redactSettings(err.Error(), settings))
+	}
+	payload.URL = merged.URL
+	if payload.URL == "" {
+		payload.URL = info.URL
+	}
+	payload.Commit = merged.Commit
+	if merged.State != "" && !strings.EqualFold(merged.State, "MERGED") {
+		payload.Merged = false
+		payload.Message = "pull request state: " + merged.State
+	} else {
+		payload.Merged = true
+		payload.Message = fmt.Sprintf("merged pull request #%d", info.ID)
+	}
+	value, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("encode %s payload: %w", HookCardMerge, err)
+	}
+	return &peggplugin.HookResult{Value: value, Handled: true}, nil
+}
+
+func mergeDirs(payload CardMerge, settings Settings) []string {
+	dirs := make([]string, 0, 5)
+	add := func(path string) {
+		if path = strings.TrimSpace(path); path != "" {
+			dirs = append(dirs, path)
+		}
+	}
+	if payload.Context != nil {
+		add(payload.Context.Path)
+	}
+	if payload.Card.Context != nil {
+		add(payload.Card.Context.Path)
+	}
+	add(payload.Repo)
+	add(settings.Repo)
+	add(settings.Workdir)
+	return dirs
 }
 
 func changeRequestBranch(payload CardSucceeded) string {

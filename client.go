@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -377,6 +378,202 @@ func (c *Client) createDataCenterPullRequest(ctx context.Context, path string, r
 		result.URL = out.Links.Self[0].Href
 	}
 	return result, nil
+}
+
+type pullRequestInfo struct {
+	ID      int64
+	URL     string
+	Version int64
+}
+
+type pullRequestMerged struct {
+	ID      int64
+	URL     string
+	Commit  string
+	Message string
+	State   string
+}
+
+func (c *Client) findPullRequest(ctx context.Context, ref repoRef, sourceBranch string) (pullRequestInfo, bool, error) {
+	path, err := c.repoPath(ref)
+	if err != nil {
+		return pullRequestInfo{}, false, err
+	}
+	sourceBranch = strings.TrimSpace(sourceBranch)
+	if sourceBranch == "" {
+		return pullRequestInfo{}, false, fmt.Errorf("source branch is required to find a pull request")
+	}
+	switch c.kind {
+	case kindDataCenter:
+		return c.findDataCenterPullRequest(ctx, path, sourceBranch)
+	default:
+		return c.findCloudPullRequest(ctx, path, sourceBranch)
+	}
+}
+
+func (c *Client) mergePullRequest(ctx context.Context, ref repoRef, info pullRequestInfo, message string) (pullRequestMerged, error) {
+	path, err := c.repoPath(ref)
+	if err != nil {
+		return pullRequestMerged{}, err
+	}
+	if info.ID <= 0 {
+		return pullRequestMerged{}, fmt.Errorf("pull request id is required to merge")
+	}
+	switch c.kind {
+	case kindDataCenter:
+		return c.mergeDataCenterPullRequest(ctx, path, info, message)
+	default:
+		return c.mergeCloudPullRequest(ctx, path, info, message)
+	}
+}
+
+func (c *Client) findCloudPullRequest(ctx context.Context, path, sourceBranch string) (pullRequestInfo, bool, error) {
+	query := url.Values{}
+	query.Set("state", "OPEN")
+	query.Set("q", fmt.Sprintf(`source.branch.name="%s"`, strings.ReplaceAll(sourceBranch, `"`, `\"`)))
+	query.Set("pagelen", "50")
+	var out struct {
+		Values []struct {
+			ID    int64  `json:"id"`
+			State string `json:"state"`
+			Links struct {
+				HTML struct {
+					Href string `json:"href"`
+				} `json:"html"`
+			} `json:"links"`
+			Source struct {
+				Branch struct {
+					Name string `json:"name"`
+				} `json:"branch"`
+			} `json:"source"`
+		} `json:"values"`
+	}
+	if err := c.getJSON(ctx, path+"/pullrequests?"+query.Encode(), &out); err != nil {
+		return pullRequestInfo{}, false, err
+	}
+	for _, pr := range out.Values {
+		if pr.ID <= 0 {
+			continue
+		}
+		if pr.Source.Branch.Name != "" && pr.Source.Branch.Name != sourceBranch {
+			continue
+		}
+		if pr.State != "" && !strings.EqualFold(pr.State, "OPEN") && !strings.EqualFold(pr.State, "MERGED") {
+			continue
+		}
+		return pullRequestInfo{ID: pr.ID, URL: pr.Links.HTML.Href}, true, nil
+	}
+	return pullRequestInfo{}, false, nil
+}
+
+func (c *Client) mergeCloudPullRequest(ctx context.Context, path string, info pullRequestInfo, message string) (pullRequestMerged, error) {
+	payload := map[string]any{"close_source_branch": false}
+	if strings.TrimSpace(message) != "" {
+		payload["message"] = strings.TrimSpace(message)
+	}
+	var out struct {
+		ID    int64  `json:"id"`
+		State string `json:"state"`
+		Links struct {
+			HTML struct {
+				Href string `json:"href"`
+			} `json:"html"`
+		} `json:"links"`
+		MergeCommit struct {
+			Hash string `json:"hash"`
+		} `json:"merge_commit"`
+	}
+	mergePath := fmt.Sprintf("%s/pullrequests/%d/merge", path, info.ID)
+	if err := c.postJSON(ctx, mergePath, payload, &out); err != nil {
+		return pullRequestMerged{}, err
+	}
+	return pullRequestMerged{
+		ID:      out.ID,
+		URL:     out.Links.HTML.Href,
+		Commit:  out.MergeCommit.Hash,
+		Message: message,
+		State:   out.State,
+	}, nil
+}
+
+func (c *Client) findDataCenterPullRequest(ctx context.Context, path, sourceBranch string) (pullRequestInfo, bool, error) {
+	query := url.Values{}
+	query.Set("state", "OPEN")
+	query.Set("limit", "100")
+	var out struct {
+		Values []struct {
+			ID      int64  `json:"id"`
+			Version int64  `json:"version"`
+			State   string `json:"state"`
+			FromRef struct {
+				ID        string `json:"id"`
+				DisplayID string `json:"displayId"`
+			} `json:"fromRef"`
+			Links struct {
+				Self []struct {
+					Href string `json:"href"`
+				} `json:"self"`
+			} `json:"links"`
+		} `json:"values"`
+	}
+	if err := c.getJSON(ctx, path+"/pull-requests?"+query.Encode(), &out); err != nil {
+		return pullRequestInfo{}, false, err
+	}
+	for _, pr := range out.Values {
+		if pr.ID <= 0 {
+			continue
+		}
+		branch := firstNonEmpty(pr.FromRef.DisplayID, trimBranchRef(pr.FromRef.ID))
+		if branch != "" && branch != sourceBranch {
+			continue
+		}
+		if pr.State != "" && !strings.EqualFold(pr.State, "OPEN") && !strings.EqualFold(pr.State, "MERGED") {
+			continue
+		}
+		url := ""
+		if len(pr.Links.Self) > 0 {
+			url = pr.Links.Self[0].Href
+		}
+		return pullRequestInfo{ID: pr.ID, URL: url, Version: pr.Version}, true, nil
+	}
+	return pullRequestInfo{}, false, nil
+}
+
+func (c *Client) mergeDataCenterPullRequest(ctx context.Context, path string, info pullRequestInfo, message string) (pullRequestMerged, error) {
+	payload := map[string]any{}
+	if strings.TrimSpace(message) != "" {
+		payload["message"] = strings.TrimSpace(message)
+	}
+	var out struct {
+		ID    int64  `json:"id"`
+		State string `json:"state"`
+		Links struct {
+			Self []struct {
+				Href string `json:"href"`
+			} `json:"self"`
+		} `json:"links"`
+		MergeCommit struct {
+			Hash string `json:"hash"`
+		} `json:"mergeCommit"`
+	}
+	mergePath := fmt.Sprintf("%s/pull-requests/%d/merge", path, info.ID)
+	if info.Version > 0 {
+		mergePath += "?version=" + strconv.FormatInt(info.Version, 10)
+	}
+	if err := c.postJSON(ctx, mergePath, payload, &out); err != nil {
+		return pullRequestMerged{}, err
+	}
+	url := ""
+	if len(out.Links.Self) > 0 {
+		url = out.Links.Self[0].Href
+	}
+	return pullRequestMerged{
+		ID:      out.ID,
+		URL:     url,
+		Commit:  out.MergeCommit.Hash,
+		Message: message,
+		State:   out.State,
+	}, nil
 }
 
 func trimBranchRef(value string) string {
